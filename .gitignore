@@ -2,6 +2,8 @@
 
 /build/
 /cmake-build-*/
+/out/
+/dist/
 
 
 .vs/
@@ -22,12 +24,19 @@
 *.a
 *.lib
 *.pdb
+*.ilk
+*.exp
 
 
 *.pcap
 *.pcapng
 
 
+*.tmp
+*.temp
+*.log
+
+
 .DS_Store
 Thumbs.db
-/out/
+Desktop.ini

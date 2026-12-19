@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <fstream>
+#include <limits>
 #include <string>
 
 namespace packet_analyzer {
@@ -24,10 +25,19 @@ namespace packet_analyzer {
             }
         }
 
+        bool valid_packet(const PacketInfo& packet)
+        {
+            return packet.timestamp_nanoseconds < 1000000000;
+        }
+
         std::string escape_csv(const std::string& value)
         {
             std::string result;
-            result.reserve(value.size() + 2);
+
+            if (value.size() <=
+                std::numeric_limits<std::size_t>::max() - 2) {
+                result.reserve(value.size() + 2);
+            }
 
             result += '"';
 
@@ -41,7 +51,6 @@ namespace packet_analyzer {
             }
 
             result += '"';
-
             return result;
         }
 
@@ -57,31 +66,24 @@ namespace packet_analyzer {
                 case '"':
                     result += "\\\"";
                     break;
-
                 case '\\':
                     result += "\\\\";
                     break;
-
                 case '\b':
                     result += "\\b";
                     break;
-
                 case '\f':
                     result += "\\f";
                     break;
-
                 case '\n':
                     result += "\\n";
                     break;
-
                 case '\r':
                     result += "\\r";
                     break;
-
                 case '\t':
                     result += "\\t";
                     break;
-
                 default:
                     if (character < 0x20) {
                         result += "\\u00";
@@ -91,7 +93,6 @@ namespace packet_analyzer {
                     else {
                         result += static_cast<char>(character);
                     }
-
                     break;
                 }
             }
@@ -131,6 +132,12 @@ namespace packet_analyzer {
             return false;
         }
 
+        for (const auto& packet : packets) {
+            if (!valid_packet(packet)) {
+                return false;
+            }
+        }
+
         auto file = open_output_file(filename);
 
         if (!file.is_open()) {
@@ -138,9 +145,10 @@ namespace packet_analyzer {
         }
 
         file
-            << "number,timestamp,captured_length,original_length,"
-            << "protocol,source,destination,source_port,"
-            << "destination_port,application,tcp_flags\n";
+            << "number,timestamp,timestamp_nanoseconds,"
+            << "captured_length,original_length,protocol,"
+            << "source,destination,source_port,destination_port,"
+            << "application,tcp_flags\n";
 
         if (!file) {
             return false;
@@ -150,6 +158,7 @@ namespace packet_analyzer {
             file
                 << packet.number << ','
                 << packet.timestamp_seconds << ','
+                << packet.timestamp_nanoseconds << ','
                 << packet.captured_length << ','
                 << packet.original_length << ','
                 << escape_csv(protocol_name(packet.protocol)) << ','
@@ -178,6 +187,12 @@ namespace packet_analyzer {
             return false;
         }
 
+        for (const auto& packet : packets) {
+            if (!valid_packet(packet)) {
+                return false;
+            }
+        }
+
         auto file = open_output_file(filename);
 
         if (!file.is_open()) {
@@ -197,6 +212,8 @@ namespace packet_analyzer {
                 << "  {\n"
                 << "    \"number\": " << packet.number << ",\n"
                 << "    \"timestamp\": " << packet.timestamp_seconds << ",\n"
+                << "    \"timestamp_nanoseconds\": "
+                << packet.timestamp_nanoseconds << ",\n"
                 << "    \"captured_length\": " << packet.captured_length << ",\n"
                 << "    \"original_length\": " << packet.original_length << ",\n"
                 << "    \"protocol\": \"" << protocol_name(packet.protocol) << "\",\n"

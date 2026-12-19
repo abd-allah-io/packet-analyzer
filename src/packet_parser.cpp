@@ -1,8 +1,10 @@
 
 #include "packet_analyzer/packet_parser.hpp"
 
+#include <algorithm>
 #include <array>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -26,16 +28,105 @@ namespace packet_analyzer {
                 );
         }
 
+        std::uint32_t read_u32(const std::uint8_t* data)
+        {
+            return
+                (static_cast<std::uint32_t>(data[0]) << 24) |
+                (static_cast<std::uint32_t>(data[1]) << 16) |
+                (static_cast<std::uint32_t>(data[2]) << 8) |
+                static_cast<std::uint32_t>(data[3]);
+        }
+
+        bool is_ipv6_extension_header(std::uint8_t protocol)
+        {
+            return protocol == 0 ||
+                protocol == 43 ||
+                protocol == 44 ||
+                protocol == 51 ||
+                protocol == 60 ||
+                protocol == 135;
+        }
+
+        bool read_jumbo_payload_length(
+            const std::uint8_t* data,
+            std::size_t offset,
+            std::size_t header_size,
+            std::uint32_t& payload_length,
+            bool& found
+        )
+        {
+            if (header_size < 8 ||
+                offset > std::numeric_limits<std::size_t>::max() - header_size) {
+                return false;
+            }
+
+            const auto end = offset + header_size;
+            std::size_t position = offset + 2;
+
+            found = false;
+            payload_length = 0;
+
+            while (position < end) {
+                const auto type = data[position];
+
+                if (type == 0) {
+                    ++position;
+                    continue;
+                }
+
+                if (!has_bytes(end, position, 2)) {
+                    return false;
+                }
+
+                const auto option_length =
+                    static_cast<std::size_t>(data[position + 1]);
+
+                if (!has_bytes(end, position + 2, option_length)) {
+                    return false;
+                }
+
+                if (type == 0xC2) {
+                    if (found ||
+                        option_length != 4 ||
+                        (position - offset) % 4 != 2) {
+                        return false;
+                    }
+
+                    payload_length = read_u32(data + position + 2);
+
+                    if (payload_length <= 65535) {
+                        return false;
+                    }
+
+                    found = true;
+                }
+
+                position += 2 + option_length;
+            }
+
+            return true;
+        }
+
         void parse_transport(
             PacketInfo& packet,
             const std::uint8_t* data,
-            std::size_t length,
+            std::size_t captured_end,
+            std::size_t declared_end,
             std::size_t offset,
-            std::uint8_t protocol
+            std::uint8_t protocol,
+            bool fragmented_payload = false,
+            bool jumbogram = false
         )
         {
+            if (offset > declared_end || offset > captured_end) {
+                return;
+            }
+
+            const auto declared_remaining = declared_end - offset;
+
             if (protocol == 6) {
-                if (!has_bytes(length, offset, 20)) {
+                if (declared_remaining < 20 ||
+                    !has_bytes(captured_end, offset, 20)) {
                     return;
                 }
 
@@ -43,7 +134,8 @@ namespace packet_analyzer {
                     static_cast<std::size_t>(data[offset + 12] >> 4) * 4;
 
                 if (header_length < 20 ||
-                    !has_bytes(length, offset, header_length)) {
+                    header_length > declared_remaining ||
+                    !has_bytes(captured_end, offset, header_length)) {
                     return;
                 }
 
@@ -67,13 +159,21 @@ namespace packet_analyzer {
             }
 
             if (protocol == 17) {
-                if (!has_bytes(length, offset, 8)) {
+                if (declared_remaining < 8 ||
+                    !has_bytes(captured_end, offset, 8)) {
                     return;
                 }
 
-                const auto udp_length = read_u16(data + offset + 4);
+                const auto udp_length =
+                    static_cast<std::size_t>(read_u16(data + offset + 4));
 
-                if (udp_length < 8) {
+                if (udp_length == 0) {
+                    if (!jumbogram || declared_remaining <= 65535) {
+                        return;
+                    }
+                }
+                else if (udp_length < 8 ||
+                    (!fragmented_payload && udp_length > declared_remaining)) {
                     return;
                 }
 
@@ -91,7 +191,8 @@ namespace packet_analyzer {
             }
 
             if (protocol == 1 || protocol == 58) {
-                if (!has_bytes(length, offset, 4)) {
+                if (declared_remaining < 4 ||
+                    !has_bytes(captured_end, offset, 4)) {
                     return;
                 }
 
@@ -106,7 +207,7 @@ namespace packet_analyzer {
             }
         }
 
-    } 
+    }
 
     PacketInfo PacketParser::parse(
         const std::uint8_t* data,
@@ -134,10 +235,11 @@ namespace packet_analyzer {
             return packet;
         }
 
+        packet.protocol = Protocol::Ethernet;
+
         std::size_t offset = 14;
         std::uint16_t ether_type = read_u16(data + 12);
 
-        
         while (ether_type == 0x8100 ||
             ether_type == 0x88A8 ||
             ether_type == 0x9100) {
@@ -149,7 +251,6 @@ namespace packet_analyzer {
             offset += 4;
         }
 
-        
         if (ether_type == 0x0806) {
             if (!has_bytes(length, offset, 28)) {
                 return packet;
@@ -177,7 +278,6 @@ namespace packet_analyzer {
             return packet;
         }
 
-        
         if (ether_type == 0x0800) {
             packet.protocol = Protocol::IPv4;
             packet.ipv4 = true;
@@ -201,16 +301,14 @@ namespace packet_analyzer {
             const auto total_length =
                 static_cast<std::size_t>(read_u16(data + offset + 2));
 
-            if (total_length < header_length) {
+            if (total_length < header_length ||
+                total_length > std::numeric_limits<std::size_t>::max() - offset) {
                 return packet;
             }
 
-            const auto available_length =
-                length - offset < total_length
-                ? length - offset
-                : total_length;
-
-            const auto ip_end = offset + available_length;
+            const auto declared_end = offset + total_length;
+            const auto captured_end = offset +
+                std::min(length - offset, total_length);
 
             packet.source = format_ipv4(data + offset + 12);
             packet.destination = format_ipv4(data + offset + 16);
@@ -218,31 +316,27 @@ namespace packet_analyzer {
             const auto transport_protocol = data[offset + 9];
             const auto fragment_field = read_u16(data + offset + 6);
             const auto fragment_offset = fragment_field & 0x1FFF;
+            const bool more_fragments = (fragment_field & 0x2000) != 0;
 
             offset += header_length;
 
-            
             if (fragment_offset != 0) {
                 return packet;
             }
 
-            
-            if (transport_protocol == 6 ||
-                transport_protocol == 17 ||
-                transport_protocol == 1) {
-                parse_transport(
-                    packet,
-                    data,
-                    ip_end,
-                    offset,
-                    transport_protocol
-                );
-            }
+            parse_transport(
+                packet,
+                data,
+                captured_end,
+                declared_end,
+                offset,
+                transport_protocol,
+                more_fragments
+            );
 
             return packet;
         }
 
-        
         if (ether_type == 0x86DD) {
             packet.protocol = Protocol::IPv6;
             packet.ipv6 = true;
@@ -252,15 +346,7 @@ namespace packet_analyzer {
                 return packet;
             }
 
-            const auto payload_length =
-                static_cast<std::size_t>(read_u16(data + offset + 4));
-
-            const auto available_payload =
-                length - offset - 40 < payload_length
-                ? length - offset - 40
-                : payload_length;
-
-            const auto ip_end = offset + 40 + available_payload;
+            const auto payload_length = read_u16(data + offset + 4);
 
             packet.source = format_ipv6(data + offset + 8);
             packet.destination = format_ipv6(data + offset + 24);
@@ -269,21 +355,101 @@ namespace packet_analyzer {
 
             offset += 40;
 
-            // Process supported IPv6 extension headers.
+            bool jumbogram = false;
+            bool hop_by_hop_allowed = next_header == 0;
+            bool hop_by_hop_seen = false;
+
+            std::size_t actual_payload_length = payload_length;
+
+            if (payload_length == 0 && next_header == 0) {
+                if (!has_bytes(length, offset, 2)) {
+                    return packet;
+                }
+
+                const auto header_size =
+                    (static_cast<std::size_t>(data[offset + 1]) + 1) * 8;
+
+                if (!has_bytes(length, offset, header_size)) {
+                    return packet;
+                }
+
+                std::uint32_t jumbo_length = 0;
+                bool found_jumbo_option = false;
+
+                if (!read_jumbo_payload_length(
+                    data,
+                    offset,
+                    header_size,
+                    jumbo_length,
+                    found_jumbo_option
+                ) || !found_jumbo_option) {
+                    return packet;
+                }
+
+                actual_payload_length = jumbo_length;
+                jumbogram = true;
+            }
+            else if (payload_length != 0 && next_header == 0) {
+                if (!has_bytes(length, offset, 2)) {
+                    return packet;
+                }
+
+                const auto header_size =
+                    (static_cast<std::size_t>(data[offset + 1]) + 1) * 8;
+
+                if (!has_bytes(length, offset, header_size)) {
+                    return packet;
+                }
+
+                std::uint32_t jumbo_length = 0;
+                bool found_jumbo_option = false;
+
+                if (!read_jumbo_payload_length(
+                    data,
+                    offset,
+                    header_size,
+                    jumbo_length,
+                    found_jumbo_option
+                ) || found_jumbo_option) {
+                    return packet;
+                }
+            }
+
+            if (actual_payload_length >
+                std::numeric_limits<std::size_t>::max() - offset) {
+                return packet;
+            }
+
+            const auto declared_end = offset + actual_payload_length;
+            const auto captured_end = offset +
+                std::min(length - offset, actual_payload_length);
+
+            bool fragmented_payload = false;
+
             for (int count = 0; count < 16; ++count) {
-                
                 if (next_header == 0 ||
                     next_header == 43 ||
                     next_header == 60 ||
                     next_header == 135) {
-                    if (!has_bytes(ip_end, offset, 2)) {
+                    if (next_header == 0) {
+                        if (!hop_by_hop_allowed || hop_by_hop_seen) {
+                            return packet;
+                        }
+
+                        hop_by_hop_seen = true;
+                        hop_by_hop_allowed = false;
+                    }
+
+                    if (!has_bytes(captured_end, offset, 2) ||
+                        !has_bytes(declared_end, offset, 2)) {
                         return packet;
                     }
 
                     const auto header_size =
                         (static_cast<std::size_t>(data[offset + 1]) + 1) * 8;
 
-                    if (!has_bytes(ip_end, offset, header_size)) {
+                    if (!has_bytes(captured_end, offset, header_size) ||
+                        !has_bytes(declared_end, offset, header_size)) {
                         return packet;
                     }
 
@@ -293,14 +459,17 @@ namespace packet_analyzer {
                     continue;
                 }
 
-                // Fragment header.
                 if (next_header == 44) {
-                    if (!has_bytes(ip_end, offset, 8)) {
+                    if (jumbogram ||
+                        !has_bytes(captured_end, offset, 8) ||
+                        !has_bytes(declared_end, offset, 8)) {
                         return packet;
                     }
 
                     const auto fragment = read_u16(data + offset + 2);
                     const bool non_initial = (fragment & 0xFFF8) != 0;
+
+                    fragmented_payload = (fragment & 0x0001) != 0;
 
                     next_header = data[offset];
                     offset += 8;
@@ -312,16 +481,17 @@ namespace packet_analyzer {
                     continue;
                 }
 
-                // Authentication Header.
                 if (next_header == 51) {
-                    if (!has_bytes(ip_end, offset, 2)) {
+                    if (!has_bytes(captured_end, offset, 2) ||
+                        !has_bytes(declared_end, offset, 2)) {
                         return packet;
                     }
 
                     const auto header_size =
                         (static_cast<std::size_t>(data[offset + 1]) + 2) * 4;
 
-                    if (!has_bytes(ip_end, offset, header_size)) {
+                    if (!has_bytes(captured_end, offset, header_size) ||
+                        !has_bytes(declared_end, offset, header_size)) {
                         return packet;
                     }
 
@@ -334,23 +504,24 @@ namespace packet_analyzer {
                 break;
             }
 
-            // Only decode supported IPv6 transport protocols.
-            if (next_header == 6 ||
-                next_header == 17 ||
-                next_header == 58) {
-                parse_transport(
-                    packet,
-                    data,
-                    ip_end,
-                    offset,
-                    next_header
-                );
+            if (is_ipv6_extension_header(next_header)) {
+                return packet;
             }
+
+            parse_transport(
+                packet,
+                data,
+                captured_end,
+                declared_end,
+                offset,
+                next_header,
+                fragmented_payload,
+                jumbogram
+            );
 
             return packet;
         }
 
-        // Unsupported EtherTypes remain Unknown.
         return packet;
     }
 
@@ -382,7 +553,6 @@ namespace packet_analyzer {
             groups[i] = read_u16(data + i * 2);
         }
 
-        
         std::size_t best_start = groups.size();
         std::size_t best_length = 0;
 
@@ -400,7 +570,7 @@ namespace packet_analyzer {
 
             const auto run_length = i - start;
 
-            if (run_length > best_length && run_length >= 2) {
+            if (run_length >= 2 && run_length > best_length) {
                 best_start = start;
                 best_length = run_length;
             }
@@ -493,44 +663,31 @@ namespace packet_analyzer {
         case 20:
         case 21:
             return "FTP";
-
         case 22:
             return "SSH";
-
         case 23:
             return "Telnet";
-
         case 25:
             return "SMTP";
-
         case 53:
             return "DNS";
-
         case 67:
         case 68:
             return "DHCP";
-
         case 80:
             return "HTTP";
-
         case 110:
             return "POP3";
-
         case 123:
             return "NTP";
-
         case 143:
             return "IMAP";
-
         case 443:
             return "HTTPS/TLS";
-
         case 993:
             return "IMAPS";
-
         case 995:
             return "POP3S";
-
         default:
             return {};
         }
@@ -557,4 +714,4 @@ namespace packet_analyzer {
         return result;
     }
 
-} 
+}

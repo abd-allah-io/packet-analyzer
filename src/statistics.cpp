@@ -51,7 +51,7 @@ namespace packet_analyzer {
         increment_saturated(packets_);
         add_saturated(bytes_, packet.original_length);
 
-        increment_saturated(protocols_[protocol_name(packet.protocol)]);
+        increment_saturated(protocols_[packet.protocol]);
 
         if (!packet.application.empty()) {
             increment_saturated(applications_[packet.application]);
@@ -72,8 +72,10 @@ namespace packet_analyzer {
 
         std::cout << "\nProtocols:\n";
 
-        for (const auto& [name, count] : protocols_) {
-            std::cout << "  " << name << ": " << count << '\n';
+        for (const auto& [protocol, count] : protocols_) {
+            std::cout
+                << "  " << protocol_name(protocol)
+                << ": " << count << '\n';
         }
 
         if (!applications_.empty()) {

@@ -22,7 +22,7 @@ namespace packet_analyzer {
         std::uint64_t packets_ = 0;
         std::uint64_t bytes_ = 0;
 
-        std::map<std::string, std::uint64_t> protocols_;
+        std::map<Protocol, std::uint64_t> protocols_;
         std::map<std::string, std::uint64_t> applications_;
     };
 

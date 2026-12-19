@@ -22,6 +22,7 @@ namespace packet_analyzer {
     struct PacketInfo {
         std::uint64_t number = 0;
         std::uint64_t timestamp_seconds = 0;
+        std::uint32_t timestamp_nanoseconds = 0;
 
         std::uint32_t captured_length = 0;
         std::uint32_t original_length = 0;

@@ -6,9 +6,11 @@
 
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 using namespace packet_analyzer;
@@ -37,15 +39,15 @@ Usage:
   packet-analyzer --file capture.pcap --export-json packets.json
 
 Options:
-  --help, -h          Show this help message.
-  --interfaces        List available capture interfaces.
-  --file <path>       Read packets from a PCAP file.
-  --interface <name>  Capture packets from a live interface.
-  --count <number>    Maximum number of packets to process.
-                      Use 0 for unlimited capture.
-  --bpf <expression>  Apply a live capture BPF filter.
-  --filter <expr>     Apply a local packet filter.
-  --export-csv <path> Export matching packets to CSV.
+  --help, -h           Show this help message.
+  --interfaces         List available capture interfaces.
+  --file <path>        Read packets from a PCAP file.
+  --interface <name>   Capture packets from a live interface.
+  --count <number>     Maximum number of packets to process.
+                       Use 0 for unlimited capture.
+  --bpf <expression>   Apply a live capture BPF filter.
+  --filter <expr>      Apply a local packet filter.
+  --export-csv <path>  Export matching packets to CSV.
   --export-json <path> Export matching packets to JSON.
 
 Local filter syntax:
@@ -116,12 +118,94 @@ Notes:
         return true;
     }
 
+    bool same_path(
+        const std::string& first,
+        const std::string& second
+    )
+    {
+        std::error_code error;
+
+        const auto first_path = std::filesystem::weakly_canonical(
+            first,
+            error
+        );
+
+        if (error) {
+            error.clear();
+
+            const auto absolute_first =
+                std::filesystem::absolute(first, error);
+
+            if (error) {
+                return first == second;
+            }
+
+            const auto absolute_second =
+                std::filesystem::absolute(second, error);
+
+            if (error) {
+                return first == second;
+            }
+
+            return absolute_first.lexically_normal() ==
+                absolute_second.lexically_normal();
+        }
+
+        const auto second_path = std::filesystem::weakly_canonical(
+            second,
+            error
+        );
+
+        if (error) {
+            error.clear();
+
+            const auto absolute_first =
+                std::filesystem::absolute(first, error);
+
+            if (error) {
+                return first == second;
+            }
+
+            const auto absolute_second =
+                std::filesystem::absolute(second, error);
+
+            if (error) {
+                return first == second;
+            }
+
+            return absolute_first.lexically_normal() ==
+                absolute_second.lexically_normal();
+        }
+
+#ifdef _WIN32
+        auto first_string = first_path.generic_wstring();
+        auto second_string = second_path.generic_wstring();
+
+        for (auto& character : first_string) {
+            if (character >= L'A' && character <= L'Z') {
+                character += L'a' - L'A';
+            }
+        }
+
+        for (auto& character : second_string) {
+            if (character >= L'A' && character <= L'Z') {
+                character += L'a' - L'A';
+            }
+        }
+
+        return first_string == second_string;
+#else
+        return first_path == second_path;
+#endif
+    }
+
     PacketInfo make_export_record(const PacketInfo& packet)
     {
         PacketInfo record;
 
         record.number = packet.number;
         record.timestamp_seconds = packet.timestamp_seconds;
+        record.timestamp_nanoseconds = packet.timestamp_nanoseconds;
         record.captured_length = packet.captured_length;
         record.original_length = packet.original_length;
         record.protocol = packet.protocol;
@@ -159,31 +243,27 @@ Notes:
         case Protocol::TCP:
             std::cout << "TCP";
             break;
-
         case Protocol::UDP:
             std::cout << "UDP";
             break;
-
         case Protocol::ICMP:
             std::cout << "ICMP";
             break;
-
         case Protocol::ICMPv6:
             std::cout << "ICMPv6";
             break;
-
         case Protocol::ARP:
             std::cout << "ARP";
             break;
-
         case Protocol::IPv4:
             std::cout << "IPv4";
             break;
-
         case Protocol::IPv6:
             std::cout << "IPv6";
             break;
-
+        case Protocol::Ethernet:
+            std::cout << "Ethernet";
+            break;
         default:
             std::cout << "Unknown";
             break;
@@ -411,6 +491,24 @@ int main(int argc, char** argv)
     if (bpf_provided && !interface_provided) {
         std::cerr << "--bpf can only be used with --interface.\n";
         return 1;
+    }
+
+    if (csv_provided && json_provided &&
+        same_path(csv_file, json_file)) {
+        std::cerr << "CSV and JSON output paths must be different.\n";
+        return 1;
+    }
+
+    if (file_provided) {
+        if (csv_provided && same_path(filename, csv_file)) {
+            std::cerr << "CSV output cannot overwrite the input capture file.\n";
+            return 1;
+        }
+
+        if (json_provided && same_path(filename, json_file)) {
+            std::cerr << "JSON output cannot overwrite the input capture file.\n";
+            return 1;
+        }
     }
 
     PacketFilter filter;
